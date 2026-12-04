@@ -1,4 +1,4 @@
-# Every lockfile's Dependabot security PRs carry the fleet's labels, so Agent Fleet reviews
+# Every lockfile's Dependabot security PRs carry the fleet's labels, so Fleet reviews
 # them. Grouping is the org/repo setting (Grouped security updates): one PR per package manager
 # and manifest directory. `open-pull-requests-limit: 0` keeps version-update PRs off; security
 # PRs still open. A labels list replaces Dependabot's defaults, so they are listed too.
