@@ -1,0 +1,21 @@
+{
+  "secrets": {},
+  "chores": {
+    "dependencies": {
+      "when": "mon week 1",
+      "off": true
+    },
+    "flow-review": {
+      "when": "mon weeks 1,2,3,4,5"
+    },
+    "security-audit": {
+      "off": true
+    },
+    "secret-scan": {
+      "off": true
+    },
+    "dependabot-cant-fix": {
+      "off": true
+    }
+  }
+}
