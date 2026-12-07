@@ -4,7 +4,7 @@
 # An agent reads this through `fleet gates owed`: it matches the changed files to
 # the kinds below, and owes every check, proof and skill of every kind it matches.
 # A file no kind matches falls to a built-in "other" kind. Every key is described in
-# kits/inbox/GATES.md in the fleet repo.
+# kits/fleet/GATES.md in the fleet repo.
 
 ci_is_proof: false          # CI runs only npm test (.github/workflows/test.yml); runs still prove things locally
 
