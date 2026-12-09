@@ -16,4 +16,4 @@ updates:
     labels:
       - "dependencies"
       - "javascript"
-      - "agent:ready"
+      - "fleet:ready"
