@@ -65,5 +65,8 @@
   },
   "prettier": {
     "printWidth": 120
+  },
+  "overrides": {
+    "uuid": "14.0.3"
   }
 }
