@@ -24,15 +24,21 @@ const largeParameterZip = (largeInput) => {
   });
 };
 
-// Builds a zip of the given archiver calls, so a test can hold entries a Turbot archive never has.
-const zipWith = (build) => {
+// Builds a zip from entries: { name, content } is a regular file, { name, symlink } a symlink to that target.
+const zipOf = (entries) => {
   return new Promise((resolve, reject) => {
     const chunks = [];
     const archive = archiver("zip");
     archive.on("data", (chunk) => chunks.push(chunk));
     archive.on("end", () => resolve(Buffer.concat(chunks)));
     archive.on("error", reject);
-    build(archive);
+    for (const entry of entries) {
+      if (entry.symlink) {
+        archive.symlink(entry.name, entry.symlink);
+      } else {
+        archive.append(entry.content, { name: entry.name });
+      }
+    }
     archive.finalize();
   });
 };
@@ -207,87 +213,6 @@ describe("expandEventData large parameter download", function () {
       .catch(done);
   });
 
-  it("expands a large parameter from an archive that also holds a folder and another file", function (done) {
-    zipWith((archive) => {
-      archive.append("", { name: "nested/" });
-      archive.append("not read", { name: "nested/other.txt" });
-      archive.append(JSON.stringify({ payload: { input: { nested: true } } }), { name: "large-input.json" });
-    })
-      .then((zip) => {
-        respond = (req, res) => res.end(zip);
-        const wrappedFn = tfn((turbot, $) => {
-          turbot.stop();
-          settle(done, () => {
-            expect($).to.deep.equal({ nested: true });
-          });
-        });
-        wrappedFn(largeParameterEvent(`${baseUrl}/large-parameter.zip`), {}, (err) => done(err || new Error("ended")));
-      })
-      .catch(done);
-  });
-
-  it("refuses an archive that holds a symbolic link, and never creates it", function (done) {
-    zipWith((archive) => {
-      archive.symlink("link", "/etc/passwd");
-      archive.append(JSON.stringify({ payload: {} }), { name: "large-input.json" });
-    })
-      .then((zip) => {
-        respond = (req, res) => res.end(zip);
-        const wrappedFn = tfn(() => done(new Error("handler should not run when the archive is refused")));
-        wrappedFn(largeParameterEvent(`${baseUrl}/large-parameter.zip`), {}, (err) => {
-          settle(done, () => {
-            expect(err).to.be.an("error");
-            expect(err.message).to.match(/symbolic link link/);
-            expect(fs.pathExistsSync(path.join(tmpDirs[0], "link"))).to.equal(false);
-          });
-        });
-      })
-      .catch(done);
-  });
-
-  it("refuses an archive entry that would land outside the folder, and never writes it", function (done) {
-    // The download folder is made inside a sandbox the test owns, so a write beside it lands in the sandbox.
-    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "escape-"));
-    const finish = (assertions) => {
-      const escaped = fs.pathExistsSync(path.join(sandbox, "escaped.txt"));
-      fs.removeSync(sandbox);
-      settle(done, () => assertions(escaped));
-    };
-    tmp.dir = (opts, cb) => originalTmpDir({ ...opts, tmpdir: sandbox }, cb);
-    // Archiver cleans ../ out of a name, so the zip is built with a same-length name and patched to the escaping one,
-    // in both the entry header and the directory at the end of the file.
-    zipWith((archive) => archive.append("escaped", { name: "aa/escaped.txt" }))
-      .then((built) => {
-        const zip = Buffer.from(built.toString("latin1").split("aa/escaped.txt").join("../escaped.txt"), "latin1");
-        respond = (req, res) => res.end(zip);
-        const wrappedFn = tfn(() => {
-          fs.removeSync(sandbox);
-          done(new Error("handler should not run when the archive is refused"));
-        });
-        wrappedFn(largeParameterEvent(`${baseUrl}/large-parameter.zip`), {}, (err) => {
-          finish((escaped) => {
-            expect(err).to.be.an("error");
-            expect(err.message).to.match(/relative path/);
-            expect(escaped).to.equal(false);
-          });
-        });
-      })
-      .catch((e) => {
-        fs.removeSync(sandbox);
-        done(e);
-      });
-  });
-
-  it("fails the expansion when the downloaded file is not a zip", function (done) {
-    respond = (req, res) => res.end("this is not a zip file");
-    const wrappedFn = tfn(() => done(new Error("handler should not run when the file is not a zip")));
-    wrappedFn(largeParameterEvent(`${baseUrl}/large-parameter.zip`), {}, (err) => {
-      settle(done, () => {
-        expect(err).to.be.an("error");
-      });
-    });
-  });
-
   it("closes the file write stream when the download fails", function (done) {
     respond = (req, res) => {
       // Promise more than is sent, then drop the connection mid-body.
@@ -331,6 +256,119 @@ describe("expandEventData large parameter download", function () {
         return done(e);
       }
       serverSocketClosed.then(() => done(), done);
+    });
+  });
+
+  describe("reading large-input.json from the zip", function () {
+    let outsideDir;
+
+    beforeEach(function () {
+      outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "turbot-fn-outside-"));
+    });
+
+    afterEach(function () {
+      fs.removeSync(outsideDir);
+    });
+
+    // Serves the zip and runs the event through expandEventData; calls back with the error the Lambda gets, or with
+    // the payload input the handler gets.
+    const expand = (zip, cb) => {
+      respond = (req, res) => {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/zip");
+        res.end(zip);
+      };
+      const wrappedFn = tfn((turbot, $) => {
+        turbot.stop();
+        cb(null, $);
+      });
+      wrappedFn(largeParameterEvent(`${baseUrl}/large-parameter.zip`), {}, (err) => cb(err || new Error("ended")));
+    };
+
+    const goodJson = JSON.stringify({ payload: { input: { fromLargeParameter: true } } });
+
+    it("fails on a symlink entry followed by a same-named file, and writes nothing outside the temp dir", function (done) {
+      const target = path.join(outsideDir, "escaped.txt");
+      zipOf([
+        { name: "link", symlink: target },
+        { name: "link", content: "written through the link" },
+        { name: "large-input.json", content: goodJson },
+      ])
+        .then((zip) =>
+          expand(zip, (err) => {
+            settle(done, () => {
+              expect(err).to.be.an("error");
+              expect(err.message).to.match(/symlink entry: link/);
+              expect(fs.existsSync(target)).to.equal(false);
+              expect(fs.readdirSync(outsideDir)).to.deep.equal([]);
+            });
+          })
+        )
+        .catch(done);
+    });
+
+    it("fails when large-input.json is itself a symlink", function (done) {
+      const target = path.join(outsideDir, "secret.json");
+      fs.writeJsonSync(target, { payload: { input: { stolen: true } } });
+      zipOf([{ name: "large-input.json", symlink: target }])
+        .then((zip) =>
+          expand(zip, (err, $) => {
+            settle(done, () => {
+              expect(err).to.be.an("error");
+              expect(err.message).to.match(/symlink entry/);
+              expect($).to.equal(undefined);
+            });
+          })
+        )
+        .catch(done);
+    });
+
+    it("fails when the zip has no large-input.json", function (done) {
+      zipOf([{ name: "other.json", content: goodJson }])
+        .then((zip) =>
+          expand(zip, (err) => {
+            settle(done, () => {
+              expect(err).to.be.an("error");
+              expect(err.message).to.match(/large-input.json not found/);
+            });
+          })
+        )
+        .catch(done);
+    });
+
+    it("fails when large-input.json is not valid JSON", function (done) {
+      zipOf([{ name: "large-input.json", content: "{not json" }])
+        .then((zip) =>
+          expand(zip, (err) => {
+            settle(done, () => {
+              expect(err).to.be.an("error");
+              expect(err).to.be.instanceOf(SyntaxError);
+            });
+          })
+        )
+        .catch(done);
+    });
+
+    it("fails when the download is not a zip", function (done) {
+      expand(Buffer.from("this is not a zip"), (err) => {
+        settle(done, () => expect(err).to.be.an("error"));
+      });
+    });
+
+    it("reads large-input.json and ignores the other entries", function (done) {
+      zipOf([
+        { name: "notes.txt", content: "not read" },
+        { name: "large-input.json", content: `\uFEFF${goodJson}` },
+      ])
+        .then((zip) =>
+          expand(zip, (err, $) => {
+            settle(done, () => {
+              expect(err).to.equal(null);
+              expect($).to.deep.equal({ fromLargeParameter: true });
+            });
+          })
+        )
+        .catch(done);
     });
   });
 });

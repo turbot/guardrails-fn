@@ -14,63 +14,12 @@ const streamBuffers = require("stream-buffers");
 const taws = require("@turbot/guardrails-aws-sdk-v3");
 const tmp = require("tmp");
 const url = require("url");
+const yauzl = require("yauzl");
 const util = require("util");
 const MessageValidator = require("@turbot/sns-validator");
-const yauzl = require("yauzl");
 const validator = new MessageValidator();
 const { SNSClient, PublishCommand } = require("@aws-sdk/client-sns");
 const { KMSClient, DecryptCommand } = require("@aws-sdk/client-kms");
-
-const ZIP_SYMLINK_MODE = 0o120000;
-const ZIP_FILE_TYPE_MASK = 0o170000;
-
-/**
- * Unpacks a zip file into dir. An entry that would land outside dir is refused (yauzl checks every name), and so is a
- * symbolic link, so an archive can never write or point anywhere but under dir.
- */
-const unzip = (zipPath, dir) => {
-  return new Promise((resolve, reject) => {
-    yauzl.open(zipPath, { lazyEntries: true }, (openErr, zipfile) => {
-      if (openErr) {
-        return reject(openErr);
-      }
-      const fail = (err) => {
-        zipfile.close();
-        return reject(err);
-      };
-      const next = (err) => (err ? fail(err) : zipfile.readEntry());
-
-      zipfile.on("error", reject);
-      zipfile.on("end", resolve);
-      zipfile.on("entry", (entry) => {
-        const mode = (entry.externalFileAttributes >>> 16) & 0xffff;
-        if ((mode & ZIP_FILE_TYPE_MASK) === ZIP_SYMLINK_MODE) {
-          return fail(new Error(`Refusing to extract symbolic link ${entry.fileName}`));
-        }
-        const target = path.resolve(dir, entry.fileName);
-        if (target !== path.resolve(dir) && !target.startsWith(path.resolve(dir) + path.sep)) {
-          return fail(new Error(`Refusing to extract ${entry.fileName} outside ${dir}`));
-        }
-        if (entry.fileName.endsWith("/")) {
-          return fs.ensureDir(target, next);
-        }
-        return fs.ensureDir(path.dirname(target), (dirErr) => {
-          if (dirErr) {
-            return fail(dirErr);
-          }
-          return zipfile.openReadStream(entry, (readErr, readStream) => {
-            if (readErr) {
-              return fail(readErr);
-            }
-            // pipeline() destroys both streams when either fails, so neither stays open.
-            return pipeline(readStream, fs.createWriteStream(target), next);
-          });
-        });
-      });
-      zipfile.readEntry();
-    });
-  });
-};
 
 const cachedCredentials = new Map();
 
@@ -186,6 +135,19 @@ const restoreCachedAWSEnvVars = () => {
   }
 };
 
+// The fields that say which run a log line is about. A failure is logged with these and never with the event or the
+// run's input: those hold the run's AWS credentials, which the log sanitizer does not reliably redact (it matches key
+// names, so it misses accessKeyId and anything inside a string such as the SNS Message).
+const runFields = (meta) => ({
+  resourceId: _.get(meta, "resourceId"),
+  processId: _.get(meta, "processId"),
+  actionId: _.get(meta, "actionId"),
+  controlId: _.get(meta, "controlId"),
+  policyId: _.get(meta, "policyValueId", _.get(meta, "policyId")),
+  tenant: _.get(meta, "tenantId"),
+  turbotVersion: _.get(meta, "turbotVersion"),
+});
+
 const initialize = (event, context, callback) => {
   const turbotOpts = {};
 
@@ -238,15 +200,7 @@ const initialize = (event, context, callback) => {
       );
     }
 
-    log.info("Received message", {
-      resourceId: _.get(msgObj, "meta.resourceId"),
-      processId: _.get(msgObj, "meta.processId"),
-      actionId: _.get(msgObj, "meta.actionId"),
-      controlId: _.get(msgObj, "meta.controlId"),
-      policyId: _.get(msgObj, "meta.policyValueId", _.get(msgObj, "meta.policyId")),
-      tenant: _.get(msgObj, "meta.tenantId"),
-      turbotVersion: _.get(msgObj, "meta.turbotVersion"),
-    });
+    log.info("Received message", runFields(_.get(msgObj, "meta")));
 
     expandEventData(msgObj, (err, updatedMsgObj) => {
       if (err) {
@@ -273,6 +227,79 @@ const initialize = (event, context, callback) => {
 
       callback(null, { turbot });
     });
+  });
+};
+
+const LARGE_INPUT_ENTRY = "large-input.json";
+
+// Reads large-input.json out of the downloaded zip, in memory. The zip comes from outside, so nothing in it is written
+// to disk: a symlink entry followed by a same-named file would otherwise write through the link to a path outside the
+// temp dir. Any symlink entry fails the read, and so does anything but a regular file named large-input.json.
+const readLargeInput = (zipPath, callback) => {
+  yauzl.open(zipPath, { lazyEntries: true }, (openErr, zipfile) => {
+    if (openErr) {
+      return callback(openErr);
+    }
+
+    let done = false;
+    const finish = (err, obj) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      zipfile.close();
+      return callback(err, obj);
+    };
+
+    let found = false;
+    let parsed;
+    zipfile.on("error", finish);
+    zipfile.on("end", () => {
+      if (!found) {
+        return finish(new Error(`${LARGE_INPUT_ENTRY} not found in the large parameter zip`));
+      }
+      return finish(null, parsed);
+    });
+    zipfile.on("entry", (entry) => {
+      // The Unix file type sits in the top bits of the external attributes; 0o120000 is a symlink.
+      const unixType = (entry.externalFileAttributes >>> 16) & 0o170000;
+      if (unixType === 0o120000) {
+        return finish(new Error(`The large parameter zip has a symlink entry: ${entry.fileName}`));
+      }
+      if (entry.fileName !== LARGE_INPUT_ENTRY) {
+        return zipfile.readEntry();
+      }
+      if (found) {
+        return finish(new Error(`The large parameter zip has more than one ${LARGE_INPUT_ENTRY}`));
+      }
+      if (unixType !== 0 && unixType !== 0o100000) {
+        return finish(new Error(`${LARGE_INPUT_ENTRY} in the large parameter zip is not a regular file`));
+      }
+      found = true;
+      zipfile.openReadStream(entry, (streamErr, stream) => {
+        if (streamErr) {
+          return finish(streamErr);
+        }
+        const chunks = [];
+        stream.on("data", (chunk) => chunks.push(chunk));
+        stream.on("error", finish);
+        stream.on("end", () => {
+          try {
+            // Same as fs.readJson: a leading byte order mark is skipped.
+            parsed = JSON.parse(
+              Buffer.concat(chunks)
+                .toString("utf8")
+                .replace(/^\uFEFF/, "")
+            );
+          } catch (parseErr) {
+            return finish(parseErr);
+          }
+          // Keep reading, so a later symlink or duplicate entry still fails the whole zip.
+          return zipfile.readEntry();
+        });
+      });
+    });
+    zipfile.readEntry();
   });
 };
 
@@ -319,26 +346,7 @@ const expandEventData = (msgObj, callback) => {
           });
         },
       ],
-      extract: [
-        "downloadLargeParameterZip",
-        (results, cb) => {
-          unzip(results.downloadLargeParameterZip, results.tmpDir)
-            .then(() => {
-              return cb(null, results.downloadLargeParameterZip);
-            })
-            .catch((ex) => {
-              return cb(ex);
-            });
-        },
-      ],
-      parsedData: [
-        "extract",
-        (results, cb) => {
-          fs.readJson(path.resolve(results.tmpDir, "large-input.json"), (err, obj) => {
-            return cb(err, obj);
-          });
-        },
-      ],
+      parsedData: ["downloadLargeParameterZip", (results, cb) => readLargeInput(results.downloadLargeParameterZip, cb)],
     },
     (err, results) => {
       if (err) {
@@ -491,8 +499,11 @@ const persistLargeCommands = (cargoContainer, opts, callback) => {
               },
             };
 
-            opts.log.debug("Options to put large commands", { options: reqOptions });
-            log.info("Saving large command with options", { options: reqOptions });
+            // The presigned URL's query string is the signature: anyone who reads it from a log can upload in
+            // place of this run. Log the path without it.
+            const loggedOptions = { ...reqOptions, path: urlOpts.pathname };
+            opts.log.debug("Options to put large commands", { options: loggedOptions });
+            log.info("Saving large command with options", { options: loggedOptions });
 
             const stream = fs.createReadStream(results.largeCommandZip);
 
@@ -744,7 +755,7 @@ function tfn(handlerCallback) {
           );
         });
       } catch (err) {
-        console.error("Caught exception while executing the handler", { error: err, event, context });
+        log.error("Caught exception while executing the handler", { error: err, ...runFields(init.turbot.meta) });
 
         // Try our best - it should really call persist large command, but not much we can do here
         finalize(event, context, init, err, null, callback);
@@ -962,7 +973,7 @@ class Run {
       },
       (err, results) => {
         if (err) {
-          log.error("Error while running", { error: err, results: results });
+          log.error("Error while running", { error: err, ...runFields(_.get(results, "launchParameters.meta")) });
           if (results.turbot) {
             logError(results.turbot, "Error while running container", err);
             results.turbot.error("Error while running container");
