@@ -6,13 +6,7 @@ const { expect } = require("chai");
 // .claude/fleet/ first and .claude/ otherwise. Nothing in this repo opens them, so
 // nothing here should spell out where they live: name the file, not its path, and a
 // later move needs no edit here.
-const NAMES = [
-  "fleet.json",
-  "gates.yml",
-  "judgement.md",
-  "intake.md",
-  "self-review-checklist.md",
-];
+const NAMES = ["fleet.json", "gates.yml", "judgement.md", "intake.md", "self-review-checklist.md"];
 const HAND_TYPED = new RegExp(
   "\\.claude/(?:fleet/|rules/)?(?:" + NAMES.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")"
 );
