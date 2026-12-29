@@ -2,20 +2,19 @@ const fs = require("fs");
 const path = require("path");
 const { expect } = require("chai");
 
-// Agent Fleet finds its files (the declaration, the gate manifest and the rest) in
-// .claude/agent-fleet/ first and .claude/ otherwise. Nothing in this repo opens them, so
+// Fleet finds its files (the declaration, the gate manifest and the rest) in
+// .claude/fleet/ first and .claude/ otherwise. Nothing in this repo opens them, so
 // nothing here should spell out where they live: name the file, not its path, and a
 // later move needs no edit here.
 const NAMES = [
-  "agent-fleet.json",
-  "inbox-gates.yml",
-  "inbox-judgement.md",
-  "inbox-intake.md",
+  "fleet.json",
+  "gates.yml",
+  "judgement.md",
+  "intake.md",
   "self-review-checklist.md",
-  "agent-worker.json", // the declaration's old name, still read
 ];
 const HAND_TYPED = new RegExp(
-  "\\.claude/(?:agent-fleet/|rules/)?(?:" + NAMES.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")"
+  "\\.claude/(?:fleet/|rules/)?(?:" + NAMES.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")"
 );
 
 // Repo-relative files whose subject is the location itself.
@@ -31,7 +30,7 @@ const walk = (dir) =>
     return entry.isFile() ? [full] : [];
   });
 
-describe("Agent Fleet file paths", () => {
+describe("Fleet file paths", () => {
   it("are not hand-typed anywhere in the repo", () => {
     const offenders = [];
     for (const file of walk(root)) {
